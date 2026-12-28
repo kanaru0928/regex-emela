@@ -1,0 +1,149 @@
+import Lib.{Match, SyntaxError}
+
+@test
+fn reusable_pattern() {
+  pattern = Lib.compile("[a-z]+\\d+")
+  assert Lib.is_match(pattern, "!abc123!")
+  assert Lib.full_match(pattern, "!abc123!") == False
+  assert Lib.full_match(pattern, "abc123")
+  assert Lib.find(pattern, "123") == None
+}
+
+@test
+fn alternatives() {
+  p = Lib.compile("a|ab")
+  assert Lib.find(p, "xab") == Some(Match(text: "a", start: 1, end: 2))
+  assert Lib.full_match(p, "ab")
+  assert Lib.find(Lib.compile("abcd|b|c"), "abc") == Some(Match(text: "b", start: 1, end: 2))
+  assert Lib.find(Lib.compile("ab+c|b"), "abbc") == Some(Match(text: "abbc", start: 0, end: 4))
+  assert Lib.full_match(Lib.compile("xy|ab|cd"), "ab")
+}
+
+@test
+fn repeats() {
+  assert Lib.full_match(Lib.compile("(?:ab){2,3}"), "ababab")
+  assert Lib.full_match(Lib.compile("a{2,}"), "a") == False
+  assert Lib.full_match(Lib.compile("a{2,}"), "aaaa")
+  assert Lib.full_match(Lib.compile("a{0}b{2}"), "bb")
+  assert Lib.full_match(Lib.compile("a{1,3}"), "aaaa") == False
+  assert Lib.find(Lib.compile("a+"), "aaa") == Some(Match(text: "aaa", start: 0, end: 3))
+  assert Lib.find(Lib.compile("a+?"), "aaa") == Some(Match(text: "a", start: 0, end: 1))
+  assert Lib.replace(Lib.compile("a{2,4}?"), "aaaa", "_") == "_aa"
+  assert Lib.replace(Lib.compile("a??"), "a", "_") == "_a"
+  assert Lib.replace(Lib.compile("<.*?>"), "<a><b>", "_") == "_<b>"
+}
+
+@test
+fn groups() {
+  p = Lib.compile("(a(b)?)(?:x)(c*)")
+  assert Lib.captures(p, "zax")
+    == Some(
+      [
+        Some(Match(text: "ax", start: 1, end: 3)),
+        Some(Match(text: "a", start: 1, end: 2)),
+        None,
+        Some(Match(text: "", start: 3, end: 3)),
+      ],
+    )
+  assert Lib.captures(p, "xx") == None
+  assert Lib.captures(Lib.compile("(a|b)+"), "ab")
+    == Some([Some(Match(text: "ab", start: 0, end: 2)), Some(Match(text: "b", start: 1, end: 2))])
+}
+
+@test
+fn classes_and_boundaries() {
+  assert Lib.full_match(Lib.compile("[^a-z]+"), "12漢")
+  assert Lib.full_match(Lib.compile("[\\dA-Z\\-]+"), "A-12")
+  assert Lib.full_match(Lib.compile("\\.\\*\\+\\?\\\\"), ".*+?\\")
+  assert Lib.full_match(Lib.compile("\\S\\s\\W\\D"), "a\n!b")
+  assert Lib.is_match(Lib.compile("\\bcat\\b"), "a cat!")
+  assert Lib.is_match(Lib.compile("\\bcat\\b"), "cats") == False
+  assert Lib.is_match(Lib.compile("\\Bcat"), "_cat")
+}
+
+@test
+fn flags_and_anchors() {
+  assert Lib.is_match(Lib.compile("(?im)^[a-z]+$"), "1\nAbC\n2")
+  assert Lib.is_match(Lib.compile("^abc$"), "\nabc") == False
+  assert Lib.full_match(Lib.compile("a.b"), "a\nb") == False
+  assert Lib.full_match(Lib.compile("(?s)a.b"), "a\nb")
+  assert Lib.full_match(Lib.compile("(?i)AbC"), "aBc")
+  assert Lib.full_match(Lib.compile("^$"), "")
+}
+
+@test
+fn unicode_positions() {
+  assert Lib.find(Lib.compile("猫."), "😀猫犬") == Some(Match(text: "猫犬", start: 1, end: 3))
+  assert Lib.full_match(Lib.compile(".."), "é")
+  assert Lib.full_match(Lib.compile("[あ-お]+"), "あいう")
+}
+
+@test
+fn multiple_matches() {
+  p = Lib.compile("\\d+")
+  assert Lib.find_all(p, "12a3")
+    == [Match(text: "12", start: 0, end: 2), Match(text: "3", start: 3, end: 4)]
+  assert Lib.split(p, "12a3") == ["", "a", ""]
+  assert Lib.replace(p, "12a3", "$1") == "$1a3"
+  assert Lib.replace_all(p, "12a3", "_") == "_a_"
+  assert Lib.replace_all(p, "abc", "_") == "abc"
+  assert Lib.split(p, "abc") == ["abc"]
+}
+
+@test
+fn empty_matches_terminate() {
+  assert Lib.replace_all(Lib.compile(""), "猫😀", "-") == "-猫-😀-"
+  assert Lib.split(Lib.compile(""), "") == ["", ""]
+  assert Lib.full_match(Lib.compile("(a?)*"), "aaa")
+  assert Lib.full_match(Lib.compile("(a|)*"), "")
+  assert Lib.replace_all(Lib.compile("^|$"), "abc", "_") == "_abc_"
+}
+
+@test
+fn invalid_patterns() {
+  List.each(
+    [
+      "(",
+      ")",
+      "[",
+      "[]",
+      "[z-a]",
+      "[\\d-a]",
+      "\\",
+      "\\1",
+      "(?=a)",
+      "(?x)",
+      "a**",
+      "*",
+      "a{2,1}",
+      "a{1001}",
+      "a{,3}",
+      "^+",
+    ],
+    |source| {
+      result = Some(Lib.compile(source)) escape { SyntaxError(_) -> None }
+      assert Option.is_none(result)
+    },
+  )
+}
+
+@test
+fn ambiguous_failure() {
+  input = List.range(0, 2000) |> List.map(|_| "a") |> String.concat
+  assert Lib.is_match(Lib.compile("(a|aa)*b"), input) == False
+}
+
+@test
+fn nullable_capture_priority() {
+  empty = Some(Match(text: "", start: 0, end: 0))
+  assert Lib.captures(Lib.compile("(a?)*"), "") == Some([empty, empty])
+  assert Lib.captures(Lib.compile("(a?)*?"), "") == Some([empty, None])
+}
+
+@test
+fn bounded_compilation() {
+  nested = List.range(0, 20) |> List.fold("a", |inner, _| "(?:#{inner})+")
+  assert Lib.full_match(Lib.compile(nested), "aa")
+  result = Some(Lib.compile("(?:(?:){1000}){1000}")) escape { SyntaxError(_) -> None }
+  assert Option.is_none(result)
+}

@@ -1,0 +1,10 @@
+import Lib.{Match}
+
+@test
+fn ticket_numbers() {
+  ticket = Lib.compile("(?i)[a-z]+-\\d+")
+  assert Lib.is_match(ticket, "Fix ABC-42")
+  assert Lib.full_match(ticket, "abc-7")
+  assert Lib.find(ticket, "Fix ABC-42") == Some(Match(text: "ABC-42", start: 4, end: 10))
+  assert Lib.replace_all(ticket, "ABC-42 and xy-1", "#") == "# and #"
+}

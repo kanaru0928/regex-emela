@@ -1,0 +1,519 @@
+import Std.Array.{Array}
+import Std.Map.{Map}
+import Std.Set.{Set}
+
+pub error SyntaxError(message: String) derive Show
+
+## A half-open interval in Unicode code points and the text it spans.
+pub type Match(text: String, start: Int, end: Int) derive Eq, Show
+
+type Flags(fold: Bool, multiline: Bool, dotall: Bool)
+
+enum Item {
+  Range(lo: Int, hi: Int)
+  Shortcut(name: String)
+}
+
+enum Test {
+  Class(items: List[Item], negated: Bool)
+  Dot
+}
+
+enum Expr {
+  Consume(test: Test)
+  Anchor(kind: String)
+  Sequence(reversed: List[Expr])
+  Choice(earlier: List[Expr], last: Expr)
+  Group(index: Int, body: Expr)
+  Repeat(body: Expr, min: Int, max: Option[Int], greedy: Bool)
+}
+
+type Cursor(chars: List[String], groups: Int)
+
+fn point(c: String) -> Int {
+  String.code_points(c) |> List.head |> Option.or(0)
+}
+
+fn literal(c: String) -> Item {
+  n = point(c)
+  Range(lo: n, hi: n)
+}
+
+fn escaped(c: String) -> Item fails SyntaxError {
+  c match {
+    "n"                                  -> literal("\n")
+    "t"                                  -> literal("\t")
+    "r"                                  -> literal("\r")
+    "f"                                  -> Range(lo: 12, hi: 12)
+    "v"                                  -> Range(lo: 11, hi: 11)
+    "b"                                  -> Range(lo: 8, hi: 8)
+    _ where String.contains("dDsSwW", c) -> Shortcut(name: c)
+    _ where String.contains("\\.^$|?*+()[]{}-/", c) -> literal(c)
+    _                                    -> fail SyntaxError(message: "unsupported escape: \\#{c}")
+  }
+}
+
+fn class_item(chars: List[String]) -> (Item, List[String]) fails SyntaxError {
+  chars match {
+    ["\\", c, ..rest] -> (escaped(c), rest)
+    ["\\"]            -> fail SyntaxError(message: "trailing escape")
+    [c, ..rest]       -> (literal(c), rest)
+    []                -> fail SyntaxError(message: "unclosed class")
+  }
+}
+
+fn class_items(chars: List[String], items: List[Item]) -> (List[Item], List[String])
+  fails SyntaxError {
+  chars match {
+    ["]", ..rest] -> {
+      if List.is_empty(items) { fail SyntaxError(message: "empty class") }
+      (items, rest)
+    }
+    _ -> {
+      (first, tail) = class_item(chars)
+      tail match {
+        ["-", c, ..more] where c != "]" -> {
+          (last, rest) = class_item([c, ..more])
+          (first, last) match {
+            (Range(lo, _), Range(hi, _)) where lo <= hi -> class_items(
+              rest,
+              [Range(lo:, hi:), ..items],
+            )
+            _ -> fail SyntaxError(message: "invalid character range")
+          }
+        }
+        _ -> class_items(tail, [first, ..items])
+      }
+    }
+  }
+}
+
+fn single(item: Item) -> Expr {
+  Consume(test: Class(items: [item], negated: False))
+}
+
+fn atom(cur: Cursor, depth: Int) -> (Expr, Cursor) fails SyntaxError {
+  cur.chars match {
+    ["(", ..tail] -> {
+      if depth >= 100 { fail SyntaxError(message: "too many nested groups") }
+      (index, inner) = tail match {
+        ["?", ":", ..rest] -> (0, Cursor(chars: rest, ..cur))
+        _                  -> (cur.groups + 1, Cursor(chars: tail, groups: cur.groups + 1))
+      }
+      (body, after) = expression(inner, depth + 1, [], [])
+      after.chars match {
+        [")", ..rest] -> {
+          value = if index == 0 { body } else { Group(index:, body:) }
+          (value, Cursor(chars: rest, ..after))
+        }
+        _ -> fail SyntaxError(message: "unclosed group")
+      }
+    }
+    ["[", ..tail] -> {
+      (negated, chars) = tail match {
+        ["^", ..rest] -> (True, rest)
+        _             -> (False, tail)
+      }
+      (items, rest) = class_items(chars, [])
+      (Consume(test: Class(items:, negated:)), Cursor(chars: rest, ..cur))
+    }
+    ["\\", c, ..rest] -> {
+      value = if c == "b" || c == "B" { Anchor(kind: c) } else { single(escaped(c)) }
+      (value, Cursor(chars: rest, ..cur))
+    }
+    [c, ..rest] -> {
+      value = c match {
+        "."                                    -> Consume(test: Dot)
+        _ where c == "^" || c == "$"           -> Anchor(kind: c)
+        _ where String.contains("*+?{}]\\", c) -> fail SyntaxError(message: "unexpected #{c}")
+        _                                      -> single(literal(c))
+      }
+      (value, Cursor(chars: rest, ..cur))
+    }
+    [] -> fail SyntaxError(message: "expected an expression")
+  }
+}
+
+fn count_digits(chars: List[String], n: Int) -> (Int, List[String]) fails SyntaxError {
+  if n > 1000 { fail SyntaxError(message: "repeat count exceeds 1000") }
+  chars match {
+    [c, ..rest] where c >= "0" && c <= "9" -> count_digits(rest, n * 10 + point(c) - 48)
+    _                                      -> (n, chars)
+  }
+}
+
+fn count(chars: List[String]) -> (Int, List[String]) fails SyntaxError {
+  chars match {
+    [c, ..rest] where c >= "0" && c <= "9" -> count_digits(rest, point(c) - 48)
+    _                                      -> fail SyntaxError(message: "expected repeat count")
+  }
+}
+
+fn bounds(chars: List[String]) -> (Int, Option[Int], List[String]) fails SyntaxError {
+  (min, tail) = count(chars)
+  tail match {
+    ["}", ..rest]      -> (min, Some(min), rest)
+    [",", "}", ..rest] -> (min, None, rest)
+    [",", ..more] -> {
+      (max, end) = count(more)
+      end match {
+        ["}", ..rest] where max >= min -> (min, Some(max), rest)
+        _                              -> fail SyntaxError(message: "invalid repeat range")
+      }
+    }
+    _                  -> fail SyntaxError(message: "invalid repeat count")
+  }
+}
+
+fn quantify(body: Expr, cur: Cursor) -> (Expr, Cursor) fails SyntaxError {
+  (min, max, tail) = cur.chars match {
+    ["*", ..rest] -> (0, None, rest)
+    ["+", ..rest] -> (1, None, rest)
+    ["?", ..rest] -> (0, Some(1), rest)
+    ["{", ..rest] -> bounds(rest)
+    _             -> (-1, None, cur.chars)
+  }
+  if min < 0 {
+    (body, cur)
+  } else {
+    body match {
+      Anchor(_) -> fail SyntaxError(message: "cannot repeat assertion")
+      _         -> ()
+    }
+    (greedy, chars) = tail match {
+      ["?", ..rest] -> (False, rest)
+      _             -> (True, tail)
+    }
+    (Repeat(body:, min:, max:, greedy:), Cursor(chars:, ..cur))
+  }
+}
+
+fn expression(cur: Cursor, depth: Int, seq: List[Expr], branches: List[Expr]) -> (Expr, Cursor)
+  fails SyntaxError {
+  cur.chars match {
+    ["|", ..rest] -> expression(
+      Cursor(chars: rest, ..cur),
+      depth,
+      [],
+      [Sequence(reversed: seq), ..branches],
+    )
+    [c, ..] where c != ")" -> {
+      (body, after) = atom(cur, depth)
+      (value, next) = quantify(body, after)
+      expression(next, depth, [value, ..seq], branches)
+    }
+    _ -> {
+      last = Sequence(reversed: seq)
+      value = if List.is_empty(branches) { last } else { Choice(earlier: branches, last:) }
+      (value, cur)
+    }
+  }
+}
+
+fn parse_flags(chars: List[String], flags: Flags) -> (Flags, List[String]) fails SyntaxError {
+  chars match {
+    ["i", ..rest] -> parse_flags(rest, Flags(fold: True, ..flags))
+    ["m", ..rest] -> parse_flags(rest, Flags(multiline: True, ..flags))
+    ["s", ..rest] -> parse_flags(rest, Flags(dotall: True, ..flags))
+    [")", ..rest] -> (flags, rest)
+    _             -> fail SyntaxError(message: "invalid flags")
+  }
+}
+
+enum Op {
+  Read(test: Test, next: Int)
+  Check(kind: String, next: Int)
+  Save(slot: Int, next: Int)
+  Fork(first: Int, second: Int)
+  Accept
+}
+
+pub opaque type Pattern(code: Array[Op], entry: Int, flags: Flags, groups: Int)
+
+# Build backwards, giving each fragment the address of its continuation.
+type Builder(ops: Map[Int, Op], entry: Int, remaining: Int)
+
+fn emit(b: Builder, op: Op) -> Builder fails SyntaxError {
+  pc = Map.size(b.ops)
+  if pc >= 20000 { fail SyntaxError(message: "pattern too large") }
+  Builder(ops: Map.insert(b.ops, pc, op), entry: pc, ..b)
+}
+
+fn fork(body: Int, exit: Int, greedy: Bool) -> Op {
+  if greedy { Fork(first: body, second: exit) } else { Fork(first: exit, second: body) }
+}
+
+fn build(before: Builder, expr: Expr) -> Builder fails SyntaxError {
+  # Even a repeated empty sequence can expand without emitting instructions.
+  if before.remaining == 0 { fail SyntaxError(message: "pattern expansion too large") }
+  b = Builder(remaining: before.remaining - 1, ..before)
+  expr match {
+    Consume(test:)      -> emit(b, Read(test:, next: b.entry))
+    Anchor(kind:)       -> emit(b, Check(kind:, next: b.entry))
+    Sequence(reversed:) -> List.fold(reversed, b, build)
+    Choice(earlier:, last:) -> List.fold(earlier, build(b, last), |right, branch| {
+      left = build(Builder(entry: b.entry, ..right), branch)
+      emit(left, Fork(first: left.entry, second: right.entry))
+    })
+    Group(index:, body:) -> {
+      end = emit(b, Save(slot: index * 2 + 1, next: b.entry))
+      start = build(end, body)
+      emit(start, Save(slot: index * 2, next: start.entry))
+    }
+    Repeat(body:, min:, max:, greedy:) -> {
+      (suffix, required) = max match {
+        None -> {
+          # Reserve the loop head so the body can jump back to it.
+          head = emit(b, Accept)
+          loop_body = build(head, body)
+          op = fork(loop_body.entry, b.entry, greedy)
+          cycle = Builder(ops: Map.insert(loop_body.ops, head.entry, op), ..loop_body)
+          # A separate entry lets a nullable first iteration keep its captures.
+          if min == 0 { (emit(cycle, op), 0) } else { (cycle, min - 1) }
+        }
+        Some(limit) -> {
+          optional = List.fold(List.range(min, limit), b, |acc, _| {
+            part = build(acc, body)
+            emit(part, fork(part.entry, b.entry, greedy))
+          })
+          (optional, min)
+        }
+      }
+      List.fold(List.range(0, required), suffix, |acc, _| build(acc, body))
+    }
+  }
+}
+
+## Compile a pattern with optional leading flags such as (?im).
+pub fn compile(source: String) -> Pattern fails SyntaxError {
+  chars = String.code_points(source) |> List.filter_map(String.from_code_point)
+  defaults = Flags(fold: False, multiline: False, dotall: False)
+  (flags, rest) = chars match {
+    ["(", "?", c, ..tail] where String.contains("ims", c) -> parse_flags([c, ..tail], defaults)
+    _                                                     -> (defaults, chars)
+  }
+  (expr, after) = expression(Cursor(chars: rest, groups: 0), 0, [], [])
+  if List.is_empty(after.chars) == False { fail SyntaxError(message: "unmatched )") }
+  start = Builder(ops: Map.insert(Map.empty(), 0, Accept), entry: 0, remaining: 50000)
+  program = build(start, expr)
+  Pattern(
+    code: Array.from_list(Map.values(program.ops)),
+    entry: program.entry,
+    flags:,
+    groups: after.groups,
+  )
+}
+
+fn digit(n: Int) -> Bool { n >= 48 && n <= 57 }
+fn lower(n: Int) -> Bool { n >= 97 && n <= 122 }
+fn upper(n: Int) -> Bool { n >= 65 && n <= 90 }
+fn word(n: Int) -> Bool { digit(n) || lower(n) || upper(n) || n == 95 }
+
+fn accepts(item: Item, n: Int, fold: Bool) -> Bool {
+  item match {
+    Range(lo:, hi:) -> {
+      alt = if lower(n) { n - 32 } else { if upper(n) { n + 32 } else { n } }
+      (lo <= n && n <= hi) || (fold && lo <= alt && alt <= hi)
+    }
+    Shortcut(name:) -> {
+      ok = String.to_ascii_lowercase(name) match {
+        "d" -> digit(n)
+        "w" -> word(n)
+        _   -> n == 32 || (n >= 9 && n <= 13)
+      }
+      ok != upper(point(name))
+    }
+  }
+}
+
+fn matches(test: Test, n: Int, flags: Flags) -> Bool {
+  test match {
+    Dot                     -> flags.dotall || n != 10
+    Class(items:, negated:) -> List.any(items, |item| accepts(item, n, flags.fold)) != negated
+  }
+}
+
+fn assertion(kind: String, prev: Int, current: Int, flags: Flags) -> Bool {
+  kind match {
+    "^" -> prev < 0 || (flags.multiline && prev == 10)
+    "$" -> current < 0 || (flags.multiline && current == 10)
+    "b" -> word(prev) != word(current)
+    _   -> word(prev) == word(current)
+  }
+}
+
+type Thread(pc: Int, start: Int, slots: Map[Int, Int])
+type Hit(start: Int, end: Int, slots: Map[Int, Int])
+type Step(pos: Int, prev: Int, current: Int, full: Bool)
+
+# Visit each instruction once per position. The first thread to reach it
+# already has the highest priority, including its capture history.
+fn advance(
+  p: Pattern,
+  s: Step,
+  work: List[Thread],
+  seen: Set[Int],
+  ready: List[Thread],
+  best: Option[Hit],
+) -> (List[Thread], Option[Hit]) {
+  work match {
+    []                                         -> (ready, best)
+    [t, ..rest] where Set.contains(seen, t.pc) -> advance(p, s, rest, seen, ready, best)
+    [t, ..rest] -> {
+      visited = Set.insert(seen, t.pc)
+      op = Array.get(p.code, t.pc) |> Option.or(Accept)
+      op match {
+        Fork(first:, second:) -> {
+          todo_list = [Thread(pc: first, ..t), Thread(pc: second, ..t), ..rest]
+          advance(p, s, todo_list, visited, ready, best)
+        }
+        Save(slot:, next:) -> {
+          saved = Thread(pc: next, slots: Map.insert(t.slots, slot, s.pos), ..t)
+          advance(p, s, [saved, ..rest], visited, ready, best)
+        }
+        Check(kind:, next:) -> {
+          more = if assertion(kind, s.prev, s.current, p.flags) {
+            [Thread(pc: next, ..t), ..rest]
+          } else {
+            rest
+          }
+          advance(p, s, more, visited, ready, best)
+        }
+        Read(test:, next:) -> {
+          pending = if s.current >= 0 && matches(test, s.current, p.flags) {
+            [Thread(pc: next, ..t), ..ready]
+          } else {
+            ready
+          }
+          advance(p, s, rest, visited, pending, best)
+        }
+        Accept -> {
+          if s.full && s.current >= 0 {
+            advance(p, s, rest, visited, ready, best)
+          } else {
+            # Only earlier alternatives may improve this match.
+            (ready, Some(Hit(start: t.start, end: s.pos, slots: t.slots)))
+          }
+        }
+      }
+    }
+  }
+}
+
+fn scan(
+  p: Pattern,
+  input: Array[Int],
+  pos: Int,
+  full: Bool,
+  pending: List[Thread],
+  best: Option[Hit],
+) -> Option[Hit] {
+  initial = Thread(pc: p.entry, start: pos, slots: Map.empty())
+  work = best match {
+    None where full == False || pos == 0 -> List.reverse([initial, ..pending])
+    _                                    -> List.reverse(pending)
+  }
+  prev = if pos == 0 { -1 } else { Array.get(input, pos - 1) |> Option.or(-1) }
+  current = Array.get(input, pos) |> Option.or(-1)
+  step = Step(pos:, prev:, current:, full:)
+  (next, found) = advance(p, step, work, Set.empty(), [], best)
+  if current < 0 || (List.is_empty(next) && (full || Option.is_some(found))) {
+    found
+  } else {
+    scan(p, input, pos + 1, full, next, found)
+  }
+}
+
+fn search(p: Pattern, input: Array[Int], pos: Int) -> Option[Hit] {
+  scan(p, input, pos, False, [], None)
+}
+
+fn substring(input: Array[Int], start: Int, end: Int) -> String {
+  Array.slice(input, start, end)
+    |> Array.to_list
+    |> List.filter_map(String.from_code_point)
+    |> String.concat
+}
+
+fn materialize(input: Array[Int], hit: Hit) -> Match {
+  Match(text: substring(input, hit.start, hit.end), start: hit.start, end: hit.end)
+}
+
+fn points(text: String) -> Array[Int] {
+  String.code_points(text) |> Array.from_list
+}
+
+## Whether any part of text matches.
+pub fn is_match(pattern: Pattern, text: String) -> Bool {
+  Option.is_some(search(pattern, points(text), 0))
+}
+
+## Whether the pattern matches the entire input.
+pub fn full_match(pattern: Pattern, text: String) -> Bool {
+  Option.is_some(scan(pattern, points(text), 0, True, [], None))
+}
+
+## Return the first leftmost match in alternative order.
+pub fn find(pattern: Pattern, text: String) -> Option[Match] {
+  input = points(text)
+  Option.map(search(pattern, input, 0), |hit| materialize(input, hit))
+}
+
+## Group zero is the entire match. Unmatched groups are None.
+pub fn captures(pattern: Pattern, text: String) -> Option[List[Option[Match]]] {
+  input = points(text)
+  Option.map(search(pattern, input, 0), |hit| {
+    groups = List.map(List.range(1, pattern.groups + 1), |i| {
+      (Map.get(hit.slots, i * 2), Map.get(hit.slots, i * 2 + 1)) match {
+        (Some(start), Some(end)) -> Some(Match(text: substring(input, start, end), start:, end:))
+        _                        -> None
+      }
+    })
+    [Some(materialize(input, hit)), ..groups]
+  })
+}
+
+fn collect(p: Pattern, input: Array[Int], pos: Int, acc: List[Hit]) -> List[Hit] {
+  if pos > Array.size(input) {
+    List.reverse(acc)
+  } else {
+    search(p, input, pos) match {
+      None -> List.reverse(acc)
+      Some(hit) -> {
+        next = if hit.start == hit.end { hit.end + 1 } else { hit.end }
+        collect(p, input, next, [hit, ..acc])
+      }
+    }
+  }
+}
+
+## Return non-overlapping matches, advancing one code point after empty matches.
+pub fn find_all(pattern: Pattern, text: String) -> List[Match] {
+  input = points(text)
+  List.map(collect(pattern, input, 0, []), |hit| materialize(input, hit))
+}
+
+## Replace the first match with a literal replacement.
+pub fn replace(pattern: Pattern, text: String, replacement: String) -> String {
+  input = points(text)
+  search(pattern, input, 0) match {
+    None -> text
+    Some(hit) -> String.concat(
+      [substring(input, 0, hit.start), replacement, substring(input, hit.end, Array.size(input))],
+    )
+  }
+}
+
+## Split at non-overlapping matches, preserving empty fields.
+pub fn split(pattern: Pattern, text: String) -> List[String] {
+  input = points(text)
+  (end, parts) = List.fold(collect(pattern, input, 0, []), (0, []), |(pos, acc), m| {
+    (m.end, [substring(input, pos, m.start), ..acc])
+  })
+  List.reverse([substring(input, end, Array.size(input)), ..parts])
+}
+
+## Replace every non-overlapping match with a literal replacement.
+pub fn replace_all(pattern: Pattern, text: String, replacement: String) -> String {
+  List.join(split(pattern, text), replacement)
+}
