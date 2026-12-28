@@ -1,0 +1,90 @@
+import Std.Array.{Array}
+import Std.Map.{Map}
+import Internal.Parser.{
+  InvalidPattern,
+  Parsed,
+  Flags,
+  Test,
+  Expr,
+  Consume,
+  Anchor,
+  Sequence,
+  Choice,
+  Group,
+  Repeat,
+}
+
+pub enum Op {
+  Read(test: Test, next: Int)
+  Check(kind: String, next: Int)
+  Save(slot: Int, next: Int)
+  Fork(first: Int, second: Int)
+  Accept
+}
+
+pub type Program(code: Array[Op], entry: Int, flags: Flags, groups: Int)
+
+# Build backwards, giving each fragment the address of its continuation.
+type Builder(ops: Map[Int, Op], entry: Int, remaining: Int)
+
+fn emit(b: Builder, op: Op) -> Builder fails InvalidPattern {
+  pc = Map.size(b.ops)
+  if pc >= 20000 { fail InvalidPattern(message: "pattern too large") }
+  Builder(ops: Map.insert(b.ops, pc, op), entry: pc, ..b)
+}
+
+fn fork(body: Int, exit: Int, greedy: Bool) -> Op {
+  if greedy { Fork(first: body, second: exit) } else { Fork(first: exit, second: body) }
+}
+
+fn build(before: Builder, expr: Expr) -> Builder fails InvalidPattern {
+  # Even a repeated empty sequence can expand without emitting instructions.
+  if before.remaining == 0 { fail InvalidPattern(message: "pattern expansion too large") }
+  b = Builder(remaining: before.remaining - 1, ..before)
+  expr match {
+    Consume(test:)      -> emit(b, Read(test:, next: b.entry))
+    Anchor(kind:)       -> emit(b, Check(kind:, next: b.entry))
+    Sequence(reversed:) -> List.fold(reversed, b, build)
+    Choice(earlier:, last:) -> List.fold(earlier, build(b, last), |right, branch| {
+      left = build(Builder(entry: b.entry, ..right), branch)
+      emit(left, Fork(first: left.entry, second: right.entry))
+    })
+    Group(index:, body:) -> {
+      end = emit(b, Save(slot: index * 2 + 1, next: b.entry))
+      start = build(end, body)
+      emit(start, Save(slot: index * 2, next: start.entry))
+    }
+    Repeat(body:, min:, max:, greedy:) -> {
+      (suffix, required) = max match {
+        None -> {
+          # Reserve the loop head so the body can jump back to it.
+          head = emit(b, Accept)
+          loop_body = build(head, body)
+          op = fork(loop_body.entry, b.entry, greedy)
+          cycle = Builder(ops: Map.insert(loop_body.ops, head.entry, op), ..loop_body)
+          # A separate entry lets a nullable first iteration keep its captures.
+          if min == 0 { (emit(cycle, op), 0) } else { (cycle, min - 1) }
+        }
+        Some(limit) -> {
+          optional = List.fold(List.range(min, limit), b, |acc, _| {
+            part = build(acc, body)
+            emit(part, fork(part.entry, b.entry, greedy))
+          })
+          (optional, min)
+        }
+      }
+      List.fold(List.range(0, required), suffix, |acc, _| build(acc, body))
+    }
+  }
+}
+
+pub fn compile(parsed: Parsed) -> Program fails InvalidPattern {
+  start = Builder(ops: Map.insert(Map.empty(), 0, Accept), entry: 0, remaining: 50000)
+  program = build(start, parsed.expr)
+  Program(
+    code: Array.from_list(Map.values(program.ops)),
+    entry: program.entry,
+    flags: parsed.flags,
+    groups: parsed.groups,
+  )
+}

@@ -1,0 +1,228 @@
+pub error InvalidPattern(message: String) derive Show
+
+pub type Flags(fold: Bool, multiline: Bool, dotall: Bool)
+
+pub enum Item {
+  Range(lo: Int, hi: Int)
+  Shortcut(name: String)
+}
+
+pub enum Test {
+  Class(items: List[Item], negated: Bool)
+  Dot
+}
+
+pub enum Expr {
+  Consume(test: Test)
+  Anchor(kind: String)
+  Sequence(reversed: List[Expr])
+  Choice(earlier: List[Expr], last: Expr)
+  Group(index: Int, body: Expr)
+  Repeat(body: Expr, min: Int, max: Option[Int], greedy: Bool)
+}
+
+type Cursor(chars: List[String], groups: Int)
+
+fn point(c: String) -> Int {
+  String.code_points(c) |> List.head |> Option.or(0)
+}
+
+fn literal(c: String) -> Item {
+  n = point(c)
+  Range(lo: n, hi: n)
+}
+
+fn escaped(c: String) -> Item fails InvalidPattern {
+  c match {
+    "n" -> literal("\n")
+    "t" -> literal("\t")
+    "r" -> literal("\r")
+    "f" -> Range(lo: 12, hi: 12)
+    "v" -> Range(lo: 11, hi: 11)
+    "b" -> Range(lo: 8, hi: 8)
+    _ where String.contains("dDsSwW", c) -> Shortcut(name: c)
+    _ where String.contains("\\.^$|?*+()[]{}-/", c) -> literal(c)
+    _   -> fail InvalidPattern(message: "unsupported escape: \\#{c}")
+  }
+}
+
+fn class_item(chars: List[String]) -> (Item, List[String]) fails InvalidPattern {
+  chars match {
+    ["\\", c, ..rest] -> (escaped(c), rest)
+    ["\\"]            -> fail InvalidPattern(message: "trailing escape")
+    [c, ..rest]       -> (literal(c), rest)
+    []                -> fail InvalidPattern(message: "unclosed class")
+  }
+}
+
+fn class_items(chars: List[String], items: List[Item]) -> (List[Item], List[String])
+  fails InvalidPattern {
+  chars match {
+    ["]", ..rest] -> {
+      if List.is_empty(items) { fail InvalidPattern(message: "empty class") }
+      (items, rest)
+    }
+    _ -> {
+      (first, tail) = class_item(chars)
+      tail match {
+        ["-", c, ..more] where c != "]" -> {
+          (last, rest) = class_item([c, ..more])
+          (first, last) match {
+            (Range(lo, _), Range(hi, _)) where lo <= hi -> class_items(
+              rest,
+              [Range(lo:, hi:), ..items],
+            )
+            _ -> fail InvalidPattern(message: "invalid character range")
+          }
+        }
+        _ -> class_items(tail, [first, ..items])
+      }
+    }
+  }
+}
+
+fn single(item: Item) -> Expr {
+  Consume(test: Class(items: [item], negated: False))
+}
+
+fn atom(cur: Cursor, depth: Int) -> (Expr, Cursor) fails InvalidPattern {
+  cur.chars match {
+    ["(", ..tail] -> {
+      if depth >= 100 { fail InvalidPattern(message: "too many nested groups") }
+      (index, inner) = tail match {
+        ["?", ":", ..rest] -> (0, Cursor(chars: rest, ..cur))
+        _                  -> (cur.groups + 1, Cursor(chars: tail, groups: cur.groups + 1))
+      }
+      (body, after) = expression(inner, depth + 1, [], [])
+      after.chars match {
+        [")", ..rest] -> {
+          value = if index == 0 { body } else { Group(index:, body:) }
+          (value, Cursor(chars: rest, ..after))
+        }
+        _ -> fail InvalidPattern(message: "unclosed group")
+      }
+    }
+    ["[", ..tail] -> {
+      (negated, chars) = tail match {
+        ["^", ..rest] -> (True, rest)
+        _             -> (False, tail)
+      }
+      (items, rest) = class_items(chars, [])
+      (Consume(test: Class(items:, negated:)), Cursor(chars: rest, ..cur))
+    }
+    ["\\", c, ..rest] -> {
+      value = if c == "b" || c == "B" { Anchor(kind: c) } else { single(escaped(c)) }
+      (value, Cursor(chars: rest, ..cur))
+    }
+    [c, ..rest] -> {
+      value = c match {
+        "."                                    -> Consume(test: Dot)
+        _ where c == "^" || c == "$"           -> Anchor(kind: c)
+        _ where String.contains("*+?{}]\\", c) -> fail InvalidPattern(message: "unexpected #{c}")
+        _                                      -> single(literal(c))
+      }
+      (value, Cursor(chars: rest, ..cur))
+    }
+    [] -> fail InvalidPattern(message: "expected an expression")
+  }
+}
+
+fn count_digits(chars: List[String], n: Int) -> (Int, List[String]) fails InvalidPattern {
+  if n > 1000 { fail InvalidPattern(message: "repeat count exceeds 1000") }
+  chars match {
+    [c, ..rest] where c >= "0" && c <= "9" -> count_digits(rest, n * 10 + point(c) - 48)
+    _                                      -> (n, chars)
+  }
+}
+
+fn count(chars: List[String]) -> (Int, List[String]) fails InvalidPattern {
+  chars match {
+    [c, ..rest] where c >= "0" && c <= "9" -> count_digits(rest, point(c) - 48)
+    _                                      -> fail InvalidPattern(message: "expected repeat count")
+  }
+}
+
+fn bounds(chars: List[String]) -> (Int, Option[Int], List[String]) fails InvalidPattern {
+  (min, tail) = count(chars)
+  tail match {
+    ["}", ..rest]      -> (min, Some(min), rest)
+    [",", "}", ..rest] -> (min, None, rest)
+    [",", ..more] -> {
+      (max, end) = count(more)
+      end match {
+        ["}", ..rest] where max >= min -> (min, Some(max), rest)
+        _                              -> fail InvalidPattern(message: "invalid repeat range")
+      }
+    }
+    _                  -> fail InvalidPattern(message: "invalid repeat count")
+  }
+}
+
+fn quantify(body: Expr, cur: Cursor) -> (Expr, Cursor) fails InvalidPattern {
+  (min, max, tail) = cur.chars match {
+    ["*", ..rest] -> (0, None, rest)
+    ["+", ..rest] -> (1, None, rest)
+    ["?", ..rest] -> (0, Some(1), rest)
+    ["{", ..rest] -> bounds(rest)
+    _             -> (-1, None, cur.chars)
+  }
+  if min < 0 {
+    (body, cur)
+  } else {
+    body match {
+      Anchor(_) -> fail InvalidPattern(message: "cannot repeat assertion")
+      _         -> ()
+    }
+    (greedy, chars) = tail match {
+      ["?", ..rest] -> (False, rest)
+      _             -> (True, tail)
+    }
+    (Repeat(body:, min:, max:, greedy:), Cursor(chars:, ..cur))
+  }
+}
+
+fn expression(cur: Cursor, depth: Int, seq: List[Expr], branches: List[Expr]) -> (Expr, Cursor)
+  fails InvalidPattern {
+  cur.chars match {
+    ["|", ..rest] -> expression(
+      Cursor(chars: rest, ..cur),
+      depth,
+      [],
+      [Sequence(reversed: seq), ..branches],
+    )
+    [c, ..] where c != ")" -> {
+      (body, after) = atom(cur, depth)
+      (value, next) = quantify(body, after)
+      expression(next, depth, [value, ..seq], branches)
+    }
+    _ -> {
+      last = Sequence(reversed: seq)
+      value = if List.is_empty(branches) { last } else { Choice(earlier: branches, last:) }
+      (value, cur)
+    }
+  }
+}
+
+fn parse_flags(chars: List[String], flags: Flags) -> (Flags, List[String]) fails InvalidPattern {
+  chars match {
+    ["i", ..rest] -> parse_flags(rest, Flags(fold: True, ..flags))
+    ["m", ..rest] -> parse_flags(rest, Flags(multiline: True, ..flags))
+    ["s", ..rest] -> parse_flags(rest, Flags(dotall: True, ..flags))
+    [")", ..rest] -> (flags, rest)
+    _             -> fail InvalidPattern(message: "invalid flags")
+  }
+}
+
+pub type Parsed(expr: Expr, flags: Flags, groups: Int)
+
+pub fn parse(source: String) -> Parsed fails InvalidPattern {
+  chars = String.code_points(source) |> List.filter_map(String.from_code_point)
+  defaults = Flags(fold: False, multiline: False, dotall: False)
+  (flags, rest) = chars match {
+    ["(", "?", c, ..tail] where String.contains("ims", c) -> parse_flags([c, ..tail], defaults)
+    _                                                     -> (defaults, chars)
+  }
+  (expr, after) = expression(Cursor(chars: rest, groups: 0), 0, [], [])
+  if List.is_empty(after.chars) == False { fail InvalidPattern(message: "unmatched )") }
+  Parsed(expr:, flags:, groups: after.groups)
+}

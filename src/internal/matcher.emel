@@ -1,0 +1,152 @@
+import Std.Array.{Array}
+import Std.Map.{Map}
+import Std.Set.{Set}
+import Internal.Parser.{Flags, Item, Range, Shortcut, Test, Dot, Class}
+import Internal.Compiler.{Program, Read, Check, Save, Fork, Accept}
+
+fn digit(n: Int) -> Bool { n >= 48 && n <= 57 }
+fn lower(n: Int) -> Bool { n >= 97 && n <= 122 }
+fn upper(n: Int) -> Bool { n >= 65 && n <= 90 }
+fn word(n: Int) -> Bool { digit(n) || lower(n) || upper(n) || n == 95 }
+
+fn accepts(item: Item, n: Int, fold: Bool) -> Bool {
+  item match {
+    Range(lo:, hi:) -> {
+      alt = if lower(n) { n - 32 } else { if upper(n) { n + 32 } else { n } }
+      (lo <= n && n <= hi) || (fold && lo <= alt && alt <= hi)
+    }
+    Shortcut(name:) -> {
+      key = String.to_ascii_lowercase(name)
+      ok = key match {
+        "d" -> digit(n)
+        "w" -> word(n)
+        _   -> n == 32 || (n >= 9 && n <= 13)
+      }
+      if name == key { ok } else { !ok }
+    }
+  }
+}
+
+fn matches(test: Test, n: Int, flags: Flags) -> Bool {
+  test match {
+    Dot                     -> flags.dotall || n != 10
+    Class(items:, negated:) -> List.any(items, |item| accepts(item, n, flags.fold)) != negated
+  }
+}
+
+fn assertion(kind: String, prev: Int, current: Int, flags: Flags) -> Bool {
+  kind match {
+    "^" -> prev < 0 || (flags.multiline && prev == 10)
+    "$" -> current < 0 || (flags.multiline && current == 10)
+    "b" -> word(prev) != word(current)
+    _   -> word(prev) == word(current)
+  }
+}
+
+type Thread(pc: Int, start: Int, slots: Map[Int, Int])
+pub type Hit(start: Int, end: Int, slots: Map[Int, Int])
+type Step(pos: Int, prev: Int, current: Int, full: Bool)
+
+# Visit each instruction once per position. The first thread to reach it
+# already has the highest priority, including its capture history.
+fn advance(
+  p: Program,
+  s: Step,
+  work: List[Thread],
+  seen: Set[Int],
+  ready: List[Thread],
+  best: Option[Hit],
+) -> (List[Thread], Option[Hit]) {
+  work match {
+    []                                         -> (ready, best)
+    [t, ..rest] where Set.contains(seen, t.pc) -> advance(p, s, rest, seen, ready, best)
+    [t, ..rest] -> {
+      visited = Set.insert(seen, t.pc)
+      op = Array.get(p.code, t.pc) |> Option.or(Accept)
+      op match {
+        Fork(first:, second:) -> {
+          todo_list = [Thread(pc: first, ..t), Thread(pc: second, ..t), ..rest]
+          advance(p, s, todo_list, visited, ready, best)
+        }
+        Save(slot:, next:) -> {
+          saved = Thread(pc: next, slots: Map.insert(t.slots, slot, s.pos), ..t)
+          advance(p, s, [saved, ..rest], visited, ready, best)
+        }
+        Check(kind:, next:) -> {
+          more = if assertion(kind, s.prev, s.current, p.flags) {
+            [Thread(pc: next, ..t), ..rest]
+          } else {
+            rest
+          }
+          advance(p, s, more, visited, ready, best)
+        }
+        Read(test:, next:) -> {
+          pending = if s.current >= 0 && matches(test, s.current, p.flags) {
+            [Thread(pc: next, ..t), ..ready]
+          } else {
+            ready
+          }
+          advance(p, s, rest, visited, pending, best)
+        }
+        Accept -> {
+          if s.full && s.current >= 0 {
+            advance(p, s, rest, visited, ready, best)
+          } else {
+            # Only earlier alternatives may improve this match.
+            (ready, Some(Hit(start: t.start, end: s.pos, slots: t.slots)))
+          }
+        }
+      }
+    }
+  }
+}
+
+fn scan(
+  p: Program,
+  input: Array[Int],
+  pos: Int,
+  full: Bool,
+  pending: List[Thread],
+  best: Option[Hit],
+) -> Option[Hit] {
+  initial = Thread(pc: p.entry, start: pos, slots: Map.empty())
+  work = best match {
+    None where full == False || pos == 0 -> List.reverse([initial, ..pending])
+    _                                    -> List.reverse(pending)
+  }
+  prev = if pos == 0 { -1 } else { Array.get(input, pos - 1) |> Option.or(-1) }
+  current = Array.get(input, pos) |> Option.or(-1)
+  step = Step(pos:, prev:, current:, full:)
+  (next, found) = advance(p, step, work, Set.empty(), [], best)
+  if current < 0 || (List.is_empty(next) && (full || Option.is_some(found))) {
+    found
+  } else {
+    scan(p, input, pos + 1, full, next, found)
+  }
+}
+
+pub fn search(p: Program, input: Array[Int], pos: Int) -> Option[Hit] {
+  scan(p, input, pos, False, [], None)
+}
+
+pub fn full_match(p: Program, input: Array[Int]) -> Bool {
+  Option.is_some(scan(p, input, 0, True, [], None))
+}
+
+pub fn find_all(p: Program, input: Array[Int]) -> List[Hit] {
+  collect(p, input, 0, [])
+}
+
+fn collect(p: Program, input: Array[Int], pos: Int, acc: List[Hit]) -> List[Hit] {
+  if pos > Array.size(input) {
+    List.reverse(acc)
+  } else {
+    search(p, input, pos) match {
+      None -> List.reverse(acc)
+      Some(hit) -> {
+        next = if hit.start == hit.end { hit.end + 1 } else { hit.end }
+        collect(p, input, next, [hit, ..acc])
+      }
+    }
+  }
+}
