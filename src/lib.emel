@@ -1,0 +1,96 @@
+import Std.Array.{Array}
+import Std.Map.{Map}
+import Internal.Parser.{InvalidPattern}
+import Internal.Compiler.{Program}
+import Internal.Matcher.{Hit}
+
+pub error SyntaxError(message: String) derive Show
+
+## A half-open interval in Unicode code points and the text it spans.
+pub type Match(text: String, start: Int, end: Int) derive Eq, Show
+
+pub opaque type Pattern(program: Program)
+
+## Compile a pattern with optional leading flags such as (?im).
+pub fn compile(source: String) -> Pattern fails SyntaxError {
+  program = Compiler.compile(Parser.parse(source)) escape {
+    InvalidPattern(message:) -> fail SyntaxError(message:)
+  }
+  Pattern(program:)
+}
+
+fn substring(input: Array[Int], start: Int, end: Int) -> String {
+  Array.slice(input, start, end)
+    |> Array.to_list
+    |> List.filter_map(String.from_code_point)
+    |> String.concat
+}
+
+fn materialize(input: Array[Int], hit: Hit) -> Match {
+  Match(text: substring(input, hit.start, hit.end), start: hit.start, end: hit.end)
+}
+
+fn points(text: String) -> Array[Int] {
+  String.code_points(text) |> Array.from_list
+}
+
+## Whether any part of text matches.
+pub fn is_match(pattern: Pattern, text: String) -> Bool {
+  Option.is_some(Matcher.search(pattern.program, points(text), 0))
+}
+
+## Whether the pattern matches the entire input.
+pub fn full_match(pattern: Pattern, text: String) -> Bool {
+  Matcher.full_match(pattern.program, points(text))
+}
+
+## Return the first leftmost match in alternative order.
+pub fn find(pattern: Pattern, text: String) -> Option[Match] {
+  input = points(text)
+  Option.map(Matcher.search(pattern.program, input, 0), |hit| materialize(input, hit))
+}
+
+## Group zero is the entire match. Unmatched groups are None.
+pub fn captures(pattern: Pattern, text: String) -> Option[List[Option[Match]]] {
+  input = points(text)
+  Option.map(Matcher.search(pattern.program, input, 0), |hit| {
+    groups = List.map(List.range(1, pattern.program.groups + 1), |i| {
+      (Map.get(hit.slots, i * 2), Map.get(hit.slots, i * 2 + 1)) match {
+        (Some(start), Some(end)) -> Some(Match(text: substring(input, start, end), start:, end:))
+        _                        -> None
+      }
+    })
+    [Some(materialize(input, hit)), ..groups]
+  })
+}
+
+## Return non-overlapping matches, advancing one code point after empty matches.
+pub fn find_all(pattern: Pattern, text: String) -> List[Match] {
+  input = points(text)
+  List.map(Matcher.find_all(pattern.program, input), |hit| materialize(input, hit))
+}
+
+## Replace the first match with a literal replacement.
+pub fn replace(pattern: Pattern, text: String, replacement: String) -> String {
+  input = points(text)
+  Matcher.search(pattern.program, input, 0) match {
+    None -> text
+    Some(hit) -> String.concat(
+      [substring(input, 0, hit.start), replacement, substring(input, hit.end, Array.size(input))],
+    )
+  }
+}
+
+## Split at non-overlapping matches, preserving empty fields.
+pub fn split(pattern: Pattern, text: String) -> List[String] {
+  input = points(text)
+  (end, parts) = List.fold(Matcher.find_all(pattern.program, input), (0, []), |(pos, acc), m| {
+    (m.end, [substring(input, pos, m.start), ..acc])
+  })
+  List.reverse([substring(input, end, Array.size(input)), ..parts])
+}
+
+## Replace every non-overlapping match with a literal replacement.
+pub fn replace_all(pattern: Pattern, text: String, replacement: String) -> String {
+  List.join(split(pattern, text), replacement)
+}
